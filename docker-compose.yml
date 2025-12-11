@@ -1,0 +1,14 @@
+services:
+  gateway:
+    build: .
+    container_name: arrow-gateway
+    ports:
+      - "8080:8080" # REST Health Check
+      - "8765:8765" # WebSocket Server
+      - "8815:8815" # Arrow Flight gRPC
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./app:/app/app:ro # Hot reload en desarrollo
+    restart: unless-stopped
