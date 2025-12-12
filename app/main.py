@@ -21,11 +21,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Loop principal de Uvicorn - será capturado al inicio
+# Esto permite que threads de gRPC ejecuten corutinas en el loop correcto
+main_loop: asyncio.AbstractEventLoop = None
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifecycle manager para iniciar/detener servicios"""
-    # Startup
+    global main_loop
+    
+    # Startup - Capturar el loop principal
+    main_loop = asyncio.get_running_loop()
+    logger.info(f"Main event loop captured: {id(main_loop)}")
+    
     logger.info("Starting Enrutador Gateway...")
     
     # Iniciar Arrow Flight Server en thread separado
@@ -116,9 +125,9 @@ async def websocket_endpoint(websocket: WebSocket):
             
             if message["type"] == "websocket.receive":
                 if "text" in message:
-                    await manager.handle_incoming_message(tenant_id, message["text"], is_binary=False)
+                    await manager.handle_incoming_message(websocket, tenant_id, message["text"], is_binary=False)
                 elif "bytes" in message:
-                    await manager.handle_incoming_message(tenant_id, message["bytes"], is_binary=True)
+                    await manager.handle_incoming_message(websocket, tenant_id, message["bytes"], is_binary=True)
             elif message["type"] == "websocket.disconnect":
                 break
                 

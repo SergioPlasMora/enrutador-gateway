@@ -6,6 +6,7 @@ import asyncio
 import uuid
 import json
 import logging
+from dataclasses import dataclass
 from typing import Dict, List, Optional, AsyncGenerator
 from itertools import cycle
 
@@ -16,16 +17,25 @@ from .models import RegisterMessage, RegisterResponse, RequestMessage, ActionTyp
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass
+class RequestContext:
+    """Contexto de un request activo, asociando websocket con su cola de respuesta"""
+    websocket: WebSocket  # El socket que enviará la respuesta
+    queue: queue.Queue    # Cola para esta request específica
+    tenant_id: str        # Tenant asociado
+
+
 class ConnectionManager:
     """Gestor de conexiones con soporte híbrido Texto/Binario y múltiples conexiones por tenant"""
     
     def __init__(self):
-        # Ahora almacenamos LISTA de WebSockets por tenant
+        # Almacenamos LISTA de WebSockets por tenant
         self._connections: Dict[str, List[WebSocket]] = {}
         # Iteradores round-robin por tenant
         self._connection_cycles: Dict[str, cycle] = {}
-        # Queues para respuestas de streaming: request_id -> queue.Queue (Thread-safe)
-        self._response_queues: Dict[str, queue.Queue] = {}
+        # Contexto de requests activos: request_id -> RequestContext
+        self._request_contexts: Dict[str, RequestContext] = {}
     
     async def register(self, websocket: WebSocket, message: RegisterMessage) -> RegisterResponse:
         tenant_id = message.tenant_id
@@ -69,49 +79,61 @@ class ConnectionManager:
     def is_connected(self, tenant_id: str) -> bool:
         return tenant_id in self._connections and len(self._connections[tenant_id]) > 0
 
+    def get_worker_count(self, tenant_id: str) -> int:
+        """Retorna el número de workers/conexiones para un tenant"""
+        if tenant_id not in self._connections:
+            return 0
+        return len(self._connections[tenant_id])
+
+    def get_specific_websocket(self, tenant_id: str, index: int) -> WebSocket:
+        """Obtiene un websocket específico por índice (para particiones)"""
+        if tenant_id not in self._connections:
+            raise ValueError(f"Tenant {tenant_id} not connected")
+        workers = self._connections[tenant_id]
+        return workers[index % len(workers)]
+
     def _get_next_websocket(self, tenant_id: str) -> WebSocket:
         """Obtiene la siguiente conexión usando Round-Robin"""
         if tenant_id not in self._connection_cycles:
             raise ValueError(f"Tenant {tenant_id} not connected")
         return next(self._connection_cycles[tenant_id])
 
-    async def send_request_stream(self, tenant_id: str, action: ActionType, ticket: str = None) -> AsyncGenerator[bytes, None]:
+    async def send_request_stream(self, tenant_id: str, action: ActionType, ticket: str = None, partition: int = None) -> AsyncGenerator[bytes, None]:
         """
         Envía request y retorna un generador asíncrono que yielderea chunks binarios.
-        Usa Round-Robin para distribuir requests entre conexiones.
+        
+        Args:
+            tenant_id: ID del tenant
+            action: Tipo de acción
+            ticket: Ticket del request
+            partition: Si se especifica, usa el worker de esa partición específica.
+                       Si es None, usa Round-Robin.
+        
+        IMPORTANTE: Cada request se asocia con un websocket específico para que
+        los mensajes binarios de respuesta se ruteen correctamente.
         """
-        # Obtener siguiente WebSocket usando Round-Robin
-        websocket = self._get_next_websocket(tenant_id)
+        # Obtener WebSocket: por partición específica o Round-Robin
+        if partition is not None:
+            websocket = self.get_specific_websocket(tenant_id, partition)
+            logger.debug(f"Using partition {partition} websocket for tenant {tenant_id}")
+        else:
+            websocket = self._get_next_websocket(tenant_id)
             
         request_id = str(uuid.uuid4())
         # Cola Sincrona Thread-Safe
         q = queue.Queue()
-        self._response_queues[request_id] = q
+        
+        # Crear contexto asociando este request con su websocket
+        ctx = RequestContext(
+            websocket=websocket,
+            queue=q,
+            tenant_id=tenant_id
+        )
+        self._request_contexts[request_id] = ctx
+        
+        logger.debug(f"Created request context {request_id} for websocket {id(websocket)}")
         
         try:
-            # 1. Enviar Request (Necesitamos hacerlo thread-safe hacia el loop principal??)
-            # websocket.send_json no es thread safe para llamar desde otro thread/loop!
-            # CRITICO: send_request_stream es llamado desde Flight Thread Loop.
-            # websocket object pertenece al Main Loop (Uvicorn).
-            # No podemos llamar await websocket.send_json() aqui directamente si estamos en otro loop!
-            
-            # Solucion: Encolar el envio? O asumir que send_json es "safe enough" (no lo es).
-            # Para PoC rápida: Usar run_coroutine_threadsafe si tuvieramos acceso al loop principal.
-            # Pero no tenemos referencia facil al loop principal aqui.
-            
-            # WORKAROUND:
-            # Uvicorn loop suele ser accesible via asyncio.get_event_loop() DESDE el main thread.
-            # Pero estamos en un thread aparte.
-            
-            # Asumamos por ahora que send_json funciona "de milagro" (a veces funciona si no hay contention) 
-            # O mejor: El unico que escribe en el socket es el main loop? No, aqui queremos escribir nosotros.
-            
-            # Si esto falla, necesitaremos una cola de salida tambien.
-            # Probemos primero arreglar la QUEUE de lectura que es el bloqueo actual confirmado.
-            
-            # ADVERTENCIA: Llamar a esto desde otro thread sin call_soon_threadsafe es peligroso.
-            # Sin embargo, el error actual es deadlock en lectura de respuesta, no crash en envio.
-            # Intentemos envio directo, si falla, refactorizamos a cola de salida.
             req = RequestMessage(
                 action=action,
                 tenant_id=tenant_id,
@@ -119,10 +141,9 @@ class ConnectionManager:
                 ticket=ticket
             )
             
-            # FIXME: Cross-thread call
             await websocket.send_json(req.model_dump())
             
-            # 2. Consumir Queue
+            # Consumir Queue
             while True:
                 # Usar to_thread para no bloquear el loop esperando la cola sincrona
                 item = await asyncio.to_thread(q.get)
@@ -139,27 +160,35 @@ class ConnectionManager:
                         continue 
                 
         finally:
-            self._response_queues.pop(request_id, None)
+            self._request_contexts.pop(request_id, None)
+            logger.debug(f"Cleaned up request context {request_id}")
 
-    async def handle_incoming_message(self, tenant_id: str, message, is_binary: bool):
+    async def handle_incoming_message(self, websocket: WebSocket, tenant_id: str, message, is_binary: bool):
         """
         Producer-side (Desde Main Loop Uvicorn).
+        
+        IMPORTANTE: Para mensajes binarios, ruteamos basándonos en el websocket
+        de origen, NO broadcast a todas las colas. Esto permite paralelismo real.
         """
         if is_binary:
-            if not self._response_queues:
-                logger.warning("Binary received but no active request")
-                return
-            for q in self._response_queues.values():
-                # put es thread-safe y no bloqueante (normalmente)
-                q.put(message)
+            # Buscar el request asociado a ESTE websocket específico
+            routed = False
+            for req_id, ctx in self._request_contexts.items():
+                if ctx.websocket is websocket:
+                    ctx.queue.put(message)
+                    routed = True
+                    break
+            
+            if not routed:
+                logger.warning(f"Binary received from websocket {id(websocket)} but no matching request context")
                 
         else:
             try:
                 data = json.loads(message)
                 request_id = data.get("request_id")
                 
-                if request_id and request_id in self._response_queues:
-                    self._response_queues[request_id].put(data)
+                if request_id and request_id in self._request_contexts:
+                    self._request_contexts[request_id].queue.put(data)
                 elif data.get("action") == "heartbeat":
                     pass 
                 else:
@@ -182,7 +211,14 @@ class ConnectionManager:
             
         request_id = str(uuid.uuid4())
         q = queue.Queue()
-        self._response_queues[request_id] = q
+        
+        # Crear contexto asociando este request con su websocket
+        ctx = RequestContext(
+            websocket=websocket,
+            queue=q,
+            tenant_id=tenant_id
+        )
+        self._request_contexts[request_id] = ctx
         
         try:
             req = RequestMessage(
@@ -192,12 +228,9 @@ class ConnectionManager:
                 descriptor=descriptor,
                 ticket=ticket
             )
-            # FIXME: Cross-thread warning
             await websocket.send_json(req.model_dump())
             
             # Esperar respuesta
-            # q.get es bloqueante, usamos to_thread con timeout manual?
-            # queue.get tiene timeout
             try:
                 response = await asyncio.to_thread(q.get, block=True, timeout=timeout)
                 from .models import ResponseMessage
@@ -206,6 +239,6 @@ class ConnectionManager:
                 raise asyncio.TimeoutError()
             
         finally:
-            self._response_queues.pop(request_id, None)
+            self._request_contexts.pop(request_id, None)
 
 manager = ConnectionManager()

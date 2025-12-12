@@ -24,10 +24,11 @@ class GatewayFlightServer(flight.FlightServerBase):
     Recibe requests gRPC de clientes y los rutea via WebSocket.
     """
     
-    def __init__(self, location: str = "grpc://0.0.0.0:8815"):
+    def __init__(self, location: str = "grpc://0.0.0.0:8815", worker_id: int = 0):
         super().__init__(location)
         self._location = location
-        logger.info(f"Arrow Flight Server initialized at {location}")
+        self._worker_id = worker_id
+        logger.info(f"Arrow Flight Server worker {worker_id} initialized at {location}")
     
     def get_flight_info(self, context, descriptor: flight.FlightDescriptor):
         """
@@ -58,19 +59,31 @@ class GatewayFlightServer(flight.FlightServerBase):
         
         # Solicitar info al Connector via WebSocket
         try:
-            loop = asyncio.new_event_loop()
             req_descriptor = {"type": "PATH", "path": [dataset_name]}
             if rows:
                 req_descriptor["rows"] = rows
-                
-            response = loop.run_until_complete(
-                manager.send_request(
+            
+            # OPTIMIZACIÓN: Usar el loop principal de Uvicorn para paralelismo real
+            from .main import main_loop
+            
+            async def fetch_info():
+                return await manager.send_request(
                     tenant_id=tenant_id,
                     action=ActionType.GET_FLIGHT_INFO,
                     descriptor=req_descriptor
                 )
-            )
-            loop.close()
+            
+            if main_loop is None:
+                # Fallback si el loop no está disponible
+                logger.warning("Main loop not available, using new event loop")
+                loop = asyncio.new_event_loop()
+                response = loop.run_until_complete(fetch_info())
+                loop.close()
+            else:
+                # Ejecutar en el loop principal - permite paralelismo real
+                future = asyncio.run_coroutine_threadsafe(fetch_info(), main_loop)
+                response = future.result(timeout=30.0)
+                
         except Exception as e:
             logger.error(f"Error getting flight info: {e}")
             raise flight.FlightUnavailableError(str(e))
@@ -95,6 +108,7 @@ class GatewayFlightServer(flight.FlightServerBase):
             ])
         
         # Crear ticket con tenant_id y dataset
+        # Cada request es independiente, el paralelismo viene de múltiples requests
         ticket_dict = {
             "tenant_id": tenant_id,
             "dataset": dataset_name
@@ -104,6 +118,7 @@ class GatewayFlightServer(flight.FlightServerBase):
             
         ticket_data = json.dumps(ticket_dict).encode()
         
+        # Un solo endpoint por request - el Gateway usará round-robin entre workers
         endpoints = [
             flight.FlightEndpoint(
                 ticket=flight.Ticket(ticket_data),
@@ -122,57 +137,38 @@ class GatewayFlightServer(flight.FlightServerBase):
     def do_get(self, context, ticket: flight.Ticket):
         """
         Obtiene datos del Connector y los stream al cliente.
+        
+        IMPORTANTE: Cada ticket contiene info de partición, permitiendo que el 
+        cliente haga múltiples do_get en paralelo, cada uno a un worker diferente.
         """
         try:
             ticket_data = json.loads(ticket.ticket.decode())
             tenant_id = ticket_data["tenant_id"]
-            # dataset = ticket_data["dataset"]
+            partition = ticket_data.get("partition")  # Nuevo: partición específica
+            total_partitions = ticket_data.get("total_partitions", 1)
         except Exception as e:
             raise flight.FlightUnavailableError(f"Invalid ticket: {e}")
         
         if not manager.is_connected(tenant_id):
             raise flight.FlightUnavailableError(f"Tenant {tenant_id} not connected")
         
+        logger.info(f"do_get for tenant {tenant_id}, partition {partition}/{total_partitions}")
+        
         try:
-            # Necesitamos ejecutar el generador async desde este thread sincrono gRPC
-            # Esto es complejo porque flight ES sincrono.
-            # Solucion: Usar un runner async que consuma el generador y pone en una Queue sincrona
-            # o recolectar todo si no hay soporte nativo facil (KISS, pero con chunks).
-            
-            # Para PoC High Perf: Recolectar batches en una lista (memoria) pero transmitidos binarios via WS
-            # es mejor que JSON.
-            # Idealmente: FlightServer deberia ser async, pero pyarrow.flight no lo es totalmente.
-            
-            # Implementacion Hibrida:
-            # Lanzamos una corutina que llena una lista/cola
-            
             batches = []
             schema = None
             
             async def consume_stream():
                 nonlocal schema
+                # Pasar la partición para dirigir al worker específico
                 generator = manager.send_request_stream(
                     tenant_id=tenant_id,
                     action=ActionType.DO_GET,
-                    ticket=base64.b64encode(ticket.ticket).decode()
+                    ticket=base64.b64encode(ticket.ticket).decode(),
+                    partition=partition  # Nuevo: especificar partición
                 )
                 
                 async for item in generator:
-                    # item son bytes del RecordBatch (IPC Message)
-                    # Necesitamos reconstruir el objeto pyarrow batch
-                    # Ojo: Para crear RecordBatchStream necesitamos Schema + Batches
-                    
-                    # Si aun no tenemos schema, esperar a que el manager lo haya procesado
-                    # (En nuestra impl manager send_request_stream descarta stream_start pero 
-                    # podriamos haber guardado el schema ahi?
-                    # CORRECCION: El manager loop descarta "stream_start" pero es ahi donde viene el schema!
-                    # Modificaremos websocket_manager para que yield schema tambien o lo extraemos del primer batch?
-                    
-                    # IPC Stream Message contiene schema en el primer mensaje usualmente?
-                    # Data Loader envia: sink = pa.BufferOutputStream(); with pa.ipc.new_stream(sink, schema) as writer: writer.write_batch(batch)
-                    # Esto crea un FULL IPC STREAM por cada batch? Si es asi, contiene schema cada uno.
-                    # Si es asi, podemos leer cada chunk independientemente.
-                    
                     reader = pa.ipc.open_stream(item)
                     if not schema:
                         schema = reader.schema
@@ -180,18 +176,26 @@ class GatewayFlightServer(flight.FlightServerBase):
                     for batch in reader:
                         batches.append(batch)
             
-            # Ejecutar consumo
-            loop = asyncio.new_event_loop()
-            loop.run_until_complete(consume_stream())
-            loop.close()
+            # CLAVE: Usar el loop principal de Uvicorn en lugar de crear uno nuevo
+            # Esto permite paralelismo real porque las corutinas comparten el mismo loop
+            from .main import main_loop
+            
+            if main_loop is None:
+                # Fallback si el loop no está disponible (edge case durante startup)
+                logger.warning("Main loop not available, using new event loop")
+                loop = asyncio.new_event_loop()
+                loop.run_until_complete(consume_stream())
+                loop.close()
+            else:
+                # Ejecutar en el loop principal - esto permite paralelismo
+                future = asyncio.run_coroutine_threadsafe(consume_stream(), main_loop)
+                future.result()  # Bloquear este thread hasta completar
             
             if not batches or not schema:
-                # Fallback vacio
                 if not schema:
                      schema = pa.schema([])
                 return flight.RecordBatchStream(pa.Table.from_batches([], schema=schema))
             
-            # Retornar stream
             return flight.RecordBatchStream(pa.Table.from_batches(batches, schema=schema))
 
         except Exception as e:
@@ -212,22 +216,44 @@ class GatewayFlightServer(flight.FlightServerBase):
             )
 
 
-def run_flight_server(host: str = "0.0.0.0", port: int = 8815):
-    """Ejecuta el servidor Arrow Flight en un thread separado"""
+def run_flight_server(host: str = "0.0.0.0", port: int = 8815, worker_id: int = 0):
+    """Ejecuta el servidor Arrow Flight (puede correr en proceso separado)"""
     location = f"grpc://{host}:{port}"
-    server = GatewayFlightServer(location)
-    logger.info(f"Starting Arrow Flight Server on {location}")
+    server = GatewayFlightServer(location, worker_id=worker_id)
+    logger.info(f"Starting Arrow Flight Server worker {worker_id} on {location}")
     server.serve()
 
 
 def start_flight_server_thread(host: str = "0.0.0.0", port: int = 8815) -> threading.Thread:
-    """Inicia el servidor en un thread daemon"""
+    """Inicia el servidor en un thread daemon (modo single-process)"""
     thread = threading.Thread(
         target=run_flight_server,
-        args=(host, port),
+        args=(host, port, 0),
         daemon=True,
         name="FlightServer"
     )
     thread.start()
     logger.info("Arrow Flight Server thread started")
     return thread
+
+
+def start_flight_workers(host: str = "0.0.0.0", port: int = 8815, num_workers: int = 4):
+    """
+    Inicia múltiples procesos Flight Server compartiendo el mismo puerto.
+    Usa SO_REUSEPORT para que el OS distribuya conexiones.
+    """
+    import multiprocessing
+    
+    processes = []
+    for i in range(num_workers):
+        p = multiprocessing.Process(
+            target=run_flight_server,
+            args=(host, port, i),
+            daemon=True,
+            name=f"FlightWorker-{i}"
+        )
+        p.start()
+        logger.info(f"Started Flight worker process {i} (pid: {p.pid})")
+        processes.append(p)
+    
+    return processes
