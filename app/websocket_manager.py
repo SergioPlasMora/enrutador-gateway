@@ -36,6 +36,11 @@ class ConnectionManager:
         self._connection_cycles: Dict[str, cycle] = {}
         # Contexto de requests activos: request_id -> RequestContext
         self._request_contexts: Dict[str, RequestContext] = {}
+        # NUEVO: Serialización de streams por WebSocket (como Node.js)
+        # WebSocket -> request_id del stream activo (None si libre)
+        self._active_streams: Dict[WebSocket, Optional[str]] = {}
+        # Locks async por WebSocket para esperar turno
+        self._stream_locks: Dict[WebSocket, asyncio.Lock] = {}
     
     async def register(self, websocket: WebSocket, message: RegisterMessage) -> RegisterResponse:
         tenant_id = message.tenant_id
@@ -61,6 +66,10 @@ class ConnectionManager:
         if websocket:
             # Remover solo esta conexión específica
             self._connections[tenant_id] = [ws for ws in self._connections[tenant_id] if ws != websocket]
+            # NUEVO: Limpiar locks de serialización
+            self._stream_locks.pop(websocket, None)
+            self._active_streams.pop(websocket, None)
+            
             if self._connections[tenant_id]:
                 # Actualizar round-robin
                 self._connection_cycles[tenant_id] = cycle(self._connections[tenant_id])
@@ -70,6 +79,10 @@ class ConnectionManager:
                 del self._connection_cycles[tenant_id]
         else:
             # Remover todas las conexiones del tenant
+            # NUEVO: Limpiar locks de todas las conexiones del tenant
+            for ws in self._connections.get(tenant_id, []):
+                self._stream_locks.pop(ws, None)
+                self._active_streams.pop(ws, None)
             del self._connections[tenant_id]
             if tenant_id in self._connection_cycles:
                 del self._connection_cycles[tenant_id]
@@ -109,8 +122,8 @@ class ConnectionManager:
             partition: Si se especifica, usa el worker de esa partición específica.
                        Si es None, usa Round-Robin.
         
-        IMPORTANTE: Cada request se asocia con un websocket específico para que
-        los mensajes binarios de respuesta se ruteen correctamente.
+        IMPORTANTE: Serializa streams por WebSocket (como Node.js) para evitar
+        confusión de chunks binarios cuando hay alta concurrencia.
         """
         # Obtener WebSocket: por partición específica o Round-Robin
         if partition is not None:
@@ -118,50 +131,61 @@ class ConnectionManager:
             logger.debug(f"Using partition {partition} websocket for tenant {tenant_id}")
         else:
             websocket = self._get_next_websocket(tenant_id)
+        
+        # NUEVO: Obtener o crear lock para este WebSocket
+        if websocket not in self._stream_locks:
+            self._stream_locks[websocket] = asyncio.Lock()
+        lock = self._stream_locks[websocket]
+        
+        # Adquirir lock - espera si otro stream está activo en este WebSocket
+        async with lock:
+            request_id = str(uuid.uuid4())
             
-        request_id = str(uuid.uuid4())
-        # Cola Sincrona Thread-Safe
-        q = queue.Queue()
-        
-        # Crear contexto asociando este request con su websocket
-        ctx = RequestContext(
-            websocket=websocket,
-            queue=q,
-            tenant_id=tenant_id
-        )
-        self._request_contexts[request_id] = ctx
-        
-        logger.debug(f"Created request context {request_id} for websocket {id(websocket)}")
-        
-        try:
-            req = RequestMessage(
-                action=action,
-                tenant_id=tenant_id,
-                request_id=request_id,
-                ticket=ticket
+            # Marcar WebSocket como ocupado
+            self._active_streams[websocket] = request_id
+            logger.debug(f"Acquired stream lock for websocket {id(websocket)}, request {request_id}")
+            
+            # Cola Sincrona Thread-Safe
+            q = queue.Queue()
+            
+            # Crear contexto asociando este request con su websocket
+            ctx = RequestContext(
+                websocket=websocket,
+                queue=q,
+                tenant_id=tenant_id
             )
+            self._request_contexts[request_id] = ctx
             
-            await websocket.send_json(req.model_dump())
-            
-            # Consumir Queue
-            while True:
-                # Usar to_thread para no bloquear el loop esperando la cola sincrona
-                item = await asyncio.to_thread(q.get)
+            try:
+                req = RequestMessage(
+                    action=action,
+                    tenant_id=tenant_id,
+                    request_id=request_id,
+                    ticket=ticket
+                )
                 
-                if isinstance(item, bytes):
-                    yield item
-                elif isinstance(item, dict):
-                    msg_type = item.get("type")
-                    if msg_type == "stream_end":
-                        break
-                    elif item.get("status") == "error":
-                        raise Exception(item.get("error"))
-                    elif msg_type == "stream_start":
-                        continue 
+                await websocket.send_json(req.model_dump())
                 
-        finally:
-            self._request_contexts.pop(request_id, None)
-            logger.debug(f"Cleaned up request context {request_id}")
+                # Consumir Queue
+                while True:
+                    # Usar to_thread para no bloquear el loop esperando la cola sincrona
+                    item = await asyncio.to_thread(q.get)
+                    
+                    if isinstance(item, bytes):
+                        yield item
+                    elif isinstance(item, dict):
+                        msg_type = item.get("type")
+                        if msg_type == "stream_end":
+                            break
+                        elif item.get("status") == "error":
+                            raise Exception(item.get("error"))
+                        elif msg_type == "stream_start":
+                            continue 
+                    
+            finally:
+                self._request_contexts.pop(request_id, None)
+                self._active_streams.pop(websocket, None)
+                logger.debug(f"Released stream lock for websocket {id(websocket)}, request {request_id}")
 
     async def handle_incoming_message(self, websocket: WebSocket, tenant_id: str, message, is_binary: bool):
         """

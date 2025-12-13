@@ -158,5 +158,7 @@ if __name__ == "__main__":
         reload=False,
         log_level="info",
         ws_max_size=1024 * 1024 * 200,  # 200MB max message size
-        timeout_keep_alive=300          # 5 min keepalive
+        timeout_keep_alive=300,         # 5 min HTTP keepalive
+        ws_ping_interval=86400,         # 1 day - effectively disables pings (None causes issues)
+        ws_ping_timeout=86400           # 1 day - effectively disables ping timeout
     )

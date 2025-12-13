@@ -18,4 +18,6 @@ COPY app/ ./app/
 EXPOSE 8080 8765 8815
 
 # Comando por defecto usando uvicorn CLI para configuración explícita
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--ws-max-size", "209715200", "--timeout-keep-alive", "300"]
+# --ws-ping-interval/--ws-ping-timeout: Set to 1 day (86400s) to effectively disable keepalive pings
+# NOTE: Using 0 causes "keepalive ping timeout" errors - must use a large value instead
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--ws-max-size", "209715200", "--timeout-keep-alive", "300", "--ws-ping-interval", "86400", "--ws-ping-timeout", "86400"]
